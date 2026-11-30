@@ -283,7 +283,10 @@ impl Filesystem for MountFs {
         self.go(move |wire| {
             log::debug!("rm path={path}");
             match wire.adapter.fs().delete(&path, false) {
-                Ok(()) => reply.ok(),
+                Ok(()) => {
+                    wire.release(&path);
+                    reply.ok();
+                }
                 Err(err) => reply.error(Errno::from(err)),
             }
         });
@@ -296,7 +299,10 @@ impl Filesystem for MountFs {
         self.go(move |wire| {
             log::debug!("rmdir path={path}");
             match wire.adapter.fs().rmdir(&path) {
-                Ok(()) => reply.ok(),
+                Ok(()) => {
+                    wire.release(&path);
+                    reply.ok();
+                }
                 Err(err) => reply.error(Errno::from(err)),
             }
         });
@@ -470,9 +476,30 @@ impl InodeTable {
             *count = count.saturating_sub(n);
             if *count == 0 {
                 self.lookups.remove(&ino);
-                if let Some(path) = self.paths.remove(&ino) {
-                    self.inos.remove(&path);
+                // A path keeps its inode number for the life of the mount: when the kernel
+                // drops a dentry (cache pressure, invalidation after a remote change) the next
+                // lookup must return the same number, or watchers such as KDE's KDirWatch see
+                // the directory as deleted. Only numbers released by a delete go away.
+                if self.paths.get(&ino).is_some_and(|path| self.inos.get(path) != Some(&ino)) {
+                    self.paths.remove(&ino);
                 }
+            }
+        }
+    }
+
+    /// Detaches `path` and everything below it from their inode numbers once they no
+    /// longer exist, so a file created later under the same name gets a fresh number.
+    fn release(&mut self, path: &RelPath) {
+        let released: Vec<(RelPath, u64)> = self
+            .inos
+            .iter()
+            .filter(|(p, _)| *p == path || p.is_descendant_of(path))
+            .map(|(p, i)| (p.clone(), *i))
+            .collect();
+        for (p, ino) in released {
+            self.inos.remove(&p);
+            if !self.lookups.contains_key(&ino) {
+                self.paths.remove(&ino);
             }
         }
     }
@@ -526,8 +553,15 @@ impl Wire {
         }
     }
 
+    fn release(&self, path: &RelPath) {
+        self.inodes.lock().unwrap().release(path);
+    }
+
     fn remap(&self, from: &RelPath, to: &RelPath) {
         let mut inodes = self.inodes.lock().unwrap();
+        if to != from {
+            inodes.release(to);
+        }
         let moved: Vec<(RelPath, u64)> = inodes
             .inos
             .iter()
